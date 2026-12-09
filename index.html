@@ -142,7 +142,7 @@ nav button.on{background:var(--acc-soft);color:var(--acc)}
 </head>
 <body>
 <div id="app"></div>
-<script>const SITES=[];const APP_VERSION='2.7.14-f';
+<script>const SITES=[];const APP_VERSION='2.7.15-f2';
 /* ===== رابط مستقبل Google Drive (يتحط مرة واحدة هنا، من غير رمز سري) =====
    الفنيين بيرفعوا عليه علطول ومش بيشوفوا أي إعدادات. */
 const DRIVE_URL=''; /* ← رابط السكريبت الجديد: الصقه بين العلامتين (يبدأ بـ https://script.google.com/macros/s/ وينتهي بـ /exec) */
@@ -559,6 +559,13 @@ async function addFiles(s,list,meta){
 const CH=6*1024*1024; /* 24 x 256KiB: مسار السكريبت الاحتياطي (كان 3 ميجا) */
 const CHD=8*1024*1024; /* رفع مباشر لـ Google: 32 x 256KiB */
 const PAR=2; /* عدد الملفات اللي بتترفع مع بعض */
+/* ---- v2.7.15: المسار الاحتياطي — الملف كله في طلب واحد للسكريبت (DriveApp على الجانب التاني).
+   بيشتغل على أي حساب، حتى اللي ناقصه صلاحية UrlFetchApp. مفيش استكمال بعد انقطاع. ---- */
+const BLOB_MAX_APP=30*1000*1000;
+const BLOB_MAX_TXT='30 ميجا';
+const NFK='sitefiles-nofetch';
+const noFetchOn=()=>{try{return localStorage.getItem(NFK)==='1'}catch(e){return false}};
+const setNoFetch=v=>{try{if(v)localStorage.setItem(NFK,'1');else localStorage.removeItem(NFK)}catch(e){}};
 /* ---- v2.5.2: ذاكرة الرفع المباشر على الجهاز (بتتجدد كل 12 ساعة أو مع كل نسخة جديدة) ---- */
 const DK='sf_direct';
 function dGet(){try{const j=JSON.parse(localStorage.getItem(DK)||'null');if(j&&j.v===APP_VERSION&&Date.now()-j.t<43200000)return j}catch(e){}return null}
@@ -579,6 +586,10 @@ async function gcall(body,ms=120000){
     const j=await r.json();if(!j.ok&&j.error==='auth')throw Object.assign(new Error('رمز الربط غير صحيح'),{fatal:true});return j}
   finally{clearTimeout(t)}}
 const b64=blob=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result).split(',')[1]||'');r.onerror=()=>rej(r.error);r.readAsDataURL(blob)});
+/* v2.7.15: نص جوجل الخام ("ليس لديك إذن لاستدعاء fetch...") مبقى بيطلع للفني */
+const SCOPERX=/external_request|permission to call|ليس لديك إذن|insufficient|ACCESS_TOKEN_SCOPE/i;
+const SCOPE_MSG='الحساب ناقصه صلاحية رفع مباشر (script.external_request). الملفات لحد ٣٠ ميجا بترفع لوحدها بالمسار الاحتياطي؛ ولو الملف أكبر: افتح السكريبت ← Project Settings ← شيل سطر oauthScopes من appsscript.json ← احفظ ← Deploy ← New version.';
+function niceErr(m){const s=String((m&&m.message)||m||'');return SCOPERX.test(s)?SCOPE_MSG:s}
 
 /* ---------- مزامنة قائمة المواقع مع Drive (المدير يكتب، الكل يقرأ) ---------- */
 async function mergeCatalog(serverSites){
@@ -609,7 +620,7 @@ async function syncSites(){
     if(S.role==='manager'&&S.mkey&&!(await dbGet('kv','catMigrated'))){
       if(S.custom.length){const r2=await gcall({action:'sites-put',sites:S.custom.map(c=>({...c,updatedAt:0}))});if(r2.ok){S.sitesRev=r2.rev||S.sitesRev;await dbPut('kv',S.sitesRev,'sitesRev');await mergeCatalog(r2.sites)}}
       await dbPut('kv',1,'catMigrated')}}
-  catch(e){if(e.fatal){S.role='tech';S.mkey=null;await dbDel('kv','mkey');await dbPut('kv','tech','role');toast('مفتاح المدير غير صالح أو اتجدد — افتح رابط المدير من البوابة تاني');render()}}}
+  catch(e){if(e.fatal){await dropKey();render();setTimeout(()=>keyGate('مفتاح المدير اللي على الجهاز مش مقبول أو اتجدد. الصقه تاني هنا.'),400)}}}
 async function queueSite(rec){
   S.pendingSites=[...S.pendingSites.filter(r=>r.id!==rec.id),rec];await dbPut('kv',S.pendingSites,'pendingSites');
   if(navigator.onLine){try{await pushSites()}catch(e){if(!e.fatal)toast('هيتزامن أول ما النت يرجع');else throw e}}}
@@ -622,8 +633,12 @@ async function libRefresh(){
   if(!S.cfg||!navigator.onLine)return;
   try{const r=await gcall({action:'lib-list'},60000);if(r.ok){S.lib={};for(const f of r.items||[])(S.lib[f.site]=S.lib[f.site]||[]).push(f);await dbPut('kv',S.lib,'lib');if(S.view==='site')render()}}catch(e){}}
 async function libUploadLegacy(r,f,key){
+  const st={folder:r.folder,key,name:safeName(f.name),type:f.type||'application/octet-stream',maxBlob:BLOB_MAX_APP};
+  if(noFetchOn())return uploadBlob({blob:f,size:f.size,name:safeName(f.name),type:f.type},st);
   const ir=await gcall({action:'file-init',folder:r.folder,name:safeName(f.name),type:f.type||'application/octet-stream',size:f.size,key});
-  if(!ir.ok)throw new Error(ir.error||'فشل بدء رفع ملف');
+  if(!ir.ok){
+    if(ir.mode==='blob'||ir.error==='nofetch'){setNoFetch(true);st.maxBlob=ir.blobMax||BLOB_MAX_APP;return uploadBlob({blob:f,size:f.size,name:safeName(f.name),type:f.type},st)}
+    throw new Error(ir.error||'فشل بدء رفع ملف')}
   let off=ir.next||0;
   if(!ir.done){while(off<f.size){
     const end=Math.min(off+CH,f.size);
@@ -633,9 +648,9 @@ async function libUploadLegacy(r,f,key){
 async function libUpload(s,list){
   const r=await gcall({action:'lib-init',site:s.id,label:s.label});if(!r.ok)throw new Error(r.error||'فشل تجهيز المجلد');
   const keyed=list.map(f=>({f,key:'lib:'+s.id+':'+uid()}));let sess={};
-  if(!S.legacy&&!directBad()){
+  if(!S.legacy&&!directBad()&&!noFetchOn()){
     const sr=await gcall({action:'sessions',folder:r.folder,origin:location.origin,files:keyed.map(({f,key})=>({key,name:safeName(f.name),type:f.type||'application/octet-stream',size:f.size}))},180000);
-    if(sr.ok)sess=sr.sessions||{};else if(/unknown action/i.test(sr.error||''))S.legacy=true}
+    if(sr.ok){sess=sr.sessions||{};setNoFetch(sr.fetch===false)}else if(/unknown action/i.test(sr.error||''))S.legacy=true}
   let n=0,i=0;
   const worker=async()=>{while(i<keyed.length){const{f,key}=keyed[i++];const se=sess[key];
     if(se&&se.done){/* ملف فاضي اتعمل */}
@@ -653,12 +668,12 @@ function renderLibCard(s){
       h('div',{style:'font-size:28px;text-align:center'},f.type&&f.type.startsWith('image/')?'🖼️':f.type&&f.type.startsWith('video/')?'🎥':f.type&&f.type.startsWith('audio/')?'🎙️':'📄'),
       h('div',{},f.name),h('div',{class:'muted'},fmtSize(f.size||0)),
       h('a',{href:f.url,target:'_blank',rel:'noopener'},h('button',{class:'sec'},'فتح')),
-      h('a',{href:'https://drive.google.com/uc?export=download&id='+f.id,target:'_blank',rel:'noopener'},h('button',{class:'sec'},'تحميل')),S.role==='manager'?h('button',{class:'bad',onclick:async()=>{if(!confirm('حذف نهائي للملف ده من المكتبة؟ مش هيتسترجع.'))return;try{const r=await gcall({action:'lib-del',id:f.id,site:s.id},60000);if(!r.ok)throw new Error(r.error||'فشل الحذف');S.lib[s.id]=(S.lib[s.id]||[]).filter(x=>x.id!==f.id);await dbPut('kv',S.lib,'lib');toast('تم حذف الملف');draw()}catch(e){toast('تعذر الحذف: '+(e.fatal?'مفتاح المدير غير صالح':e.message))}}},'حذف'):null)):[h('p',{class:'muted'},navigator.onLine?'مفيش مرفقات للموقع ده لسه.':'المكتبة محتاجة إنترنت أول مرة عشان تظهر.')]))};
-  const upBtn=S.role==='manager'?h('button',{class:'sec',onclick:()=>{const i=h('input',{type:'file',multiple:true,style:'display:none'});i.onchange=async()=>{if(!i.files.length)return;toast('جاري رفع المرفقات...');try{await libUpload(s,[...i.files]);toast('تم الرفع للمكتبة')}catch(e){toast('تعذر الرفع: '+(e.fatal?'مفتاح المدير غير صالح':e.message))}draw()};document.body.append(i);i.click();setTimeout(()=>i.remove(),60000)}},'رفع مرفقات للموقع'):null;
+      h('a',{href:'https://drive.google.com/uc?export=download&id='+f.id,target:'_blank',rel:'noopener'},h('button',{class:'sec'},'تحميل')),S.role==='manager'?h('button',{class:'bad',onclick:async()=>{if(!confirm('حذف نهائي للملف ده من المكتبة؟ مش هيتسترجع.'))return;try{const r=await gcall({action:'lib-del',id:f.id,site:s.id},60000);if(!r.ok)throw new Error(r.error||'فشل الحذف');S.lib[s.id]=(S.lib[s.id]||[]).filter(x=>x.id!==f.id);await dbPut('kv',S.lib,'lib');toast('تم حذف الملف');draw()}catch(e){toast('تعذر الحذف: '+(e.fatal?'مفتاح المدير غير صالح':niceErr(e.message)))}}},'حذف'):null)):[h('p',{class:'muted'},navigator.onLine?'مفيش مرفقات للموقع ده لسه.':'المكتبة محتاجة إنترنت أول مرة عشان تظهر.')]))};
+  const upBtn=S.role==='manager'?h('button',{class:'sec',onclick:()=>{const i=h('input',{type:'file',multiple:true,style:'display:none'});i.onchange=async()=>{if(!i.files.length)return;toast('جاري رفع المرفقات...');try{await libUpload(s,[...i.files]);toast('تم الرفع للمكتبة')}catch(e){toast('تعذر الرفع: '+(e.fatal?'مفتاح المدير غير صالح':niceErr(e.message)))}draw()};document.body.append(i);i.click();setTimeout(()=>i.remove(),60000)}},'رفع مرفقات للموقع'):null;
   draw();
   return h('div',{class:'card'},h('h3',{},'مكتبة الموقع'),upBtn?h('div',{class:'row'},upBtn):null,box)}
 function pctOf(v){const fs=Object.values(v.up?.files||{});if(!v.bytes)return v.status==='sent'?100:0;return Math.min(100,Math.round(fs.reduce((a,s)=>a+(s.done?s.size:Math.max(s.off||0,s.live||0)),0)/v.bytes*100))}
-function modeTag(v){const fs=Object.values(v.up?.files||{});const bad=fs.find(s=>s.direct===false);if(bad)return' · مسار احتياطي (أبطأ)'+(bad.why?': '+bad.why:'');if(fs.some(s=>s.okDirect))return' · مباشر';if(fs.some(s=>s.url))return' · مباشر';return''}
+function modeTag(v){const fs=Object.values(v.up?.files||{});if(fs.some(s=>s.blob))return' · مسار احتياطي';const bad=fs.find(s=>s.direct===false);if(bad)return' · مسار احتياطي (أبطأ)'+(bad.why?': '+bad.why:'');if(fs.some(s=>s.okDirect))return' · مباشر';if(fs.some(s=>s.url))return' · مباشر';return''}
 function stage(t){S.stage=t||null;S.stageAt=Date.now();if(t&&!S.stageTick)S.stageTick=setInterval(updateBanner,1000);else if(!t&&S.stageTick){clearInterval(S.stageTick);S.stageTick=null}updateBanner()}
 function updateBanner(){
   const el=document.getElementById('upbar');if(!el)return;
@@ -677,7 +692,11 @@ async function uploadVisitLegacy(v){
     v.up.text=true;await saveVisit(v)}
   for(const f of files){
     const st=v.up.files[f.id]||(v.up.files[f.id]={size:f.size,off:0});if(st.done)continue;
+    /* v2.7.15: الحساب ناقصه صلاحية UrlFetchApp => الملف كله مرة واحدة */
+    if(noFetchOn()){st.blob=true;st.maxBlob=BLOB_MAX_APP;st.folder=v.up.folder;st.name=safeName(f.name);st.type=f.type;st.key=st.key||v.id+':'+f.id}
+    if(st.blob){await uploadBlob({blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},st);st.done=true;await saveVisit(v);updateBanner();continue}
     if(!st.key){const r=await gcall({action:'file-init',folder:v.up.folder,name:safeName(f.name),type:f.type,size:f.size,key:v.id+':'+f.id});
+      if(r.mode==='blob'||r.error==='nofetch'){setNoFetch(true);st.blob=true;st.maxBlob=r.blobMax||BLOB_MAX_APP;st.folder=v.up.folder;st.name=safeName(f.name);st.type=f.type;st.key=st.key||v.id+':'+f.id;await uploadBlob({blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},st);st.done=true;await saveVisit(v);updateBanner();continue}
       if(r.restart){delete v.up.files[f.id];await saveVisit(v);throw new Error('جلسة رفع قديمة اتلغت — الملف هيتبدأ من الأول في المحاولة الجاية')}
       if(!r.ok)throw new Error(r.error||'فشل بدء رفع الملف');
       st.key=r.key;st.off=r.next||0;if(r.done){st.done=true;await saveVisit(v);updateBanner();continue}await saveVisit(v)}
@@ -708,8 +727,21 @@ function probeDirect(url,size){return new Promise(res=>{
   const x=new XMLHttpRequest();x.open('PUT',url);x.timeout=20000;x.setRequestHeader('Content-Range','bytes */'+size);
   x.onload=()=>res({ok:x.status===200||x.status===201||x.status===308,gone:x.status===404||x.status===410,status:x.status});
   x.onerror=()=>res({ok:false,status:0});x.ontimeout=()=>res({ok:false,status:0,timeout:true});x.send()})}
+/* v2.7.15: المسار الاحتياطي. الملف كله base64 في طلب واحد، والسكريبت بيحفظه بـ DriveApp
+   (محتاج صلاحية Drive بس). key بيمنع تكرار الملف لو الشبكة قطعت بعد الحفظ والتطبيق بعت تاني. */
+async function uploadBlob(f,st){
+  const max=st.maxBlob||BLOB_MAX_APP;
+  if(f.size>max)throw new Error('الملف '+fmtSize(f.size)+' أكبر من الحد ('+BLOB_MAX_TXT+'). امسحه من التقرير وابعته تاني، أو صوّر فيديو أقصر.');
+  const r=await gcall({action:'put',folder:st.folder,name:st.name||f.name,type:st.type||f.type||'application/octet-stream',size:f.size,key:st.key,data:await b64(f.blob)},300000);
+  if(r.ok&&r.done){st.off=f.size;return}
+  if(r.mode==='blob'||r.error==='nofetch')throw new Error('external_request');
+  if(r.error==='too big')throw new Error('الملف أكبر من الحد ('+BLOB_MAX_TXT+'). امسحه من التقرير وابعته تاني، أو صوّر فيديو أقصر.');
+  if(r.error==='bad data')throw new Error('الملف وصل ناقص للسيرفر. جرّب تبعته تاني.');
+  throw new Error(r.error||'فشل رفع الملف');
+}
 /* v = الزيارة (أو null للمكتبة)، f = {blob,size,name,type}، st = حالة الملف {off,key,url,folder,...} */
 async function uploadFile(v,f,st){
+  if(st.blob){await uploadBlob(f,st);st.done=true;return} /* v2.7.15: المسار الاحتياطي */
   const save=async()=>{if(v)await saveVisit(v)};
   const folder=st.folder||(v&&v.up&&v.up.folder)||'';
   if(st.url&&st.direct!==false&&!st.okDirect&&directBad()){st.direct=false;st.why='معطل على الجهاز'}
@@ -767,7 +799,8 @@ async function uploadVisit(v){
     stage('جاري تجهيز مجلد التقرير على درايف');let r;try{r=await gcall({action:'begin',reportId:v.id,org,secm:secM(v),section:secOf(v),maintName:v.maint?mlab(v.maint):'بدون تحديد',site:v.siteLabel,code:v.siteCode,tech:v.tech,at:v.at,origin:location.origin,nosess:directBad(),text:summaryText(v),json:JSON.stringify({...m,up:undefined}),files:files.map(f=>({key:v.id+':'+f.id,name:safeName(f.name),type:f.type,size:f.size}))},180000)}finally{stage(null)}
     if(!r.ok){if(/unknown action/i.test(r.error||''))S.legacy=true;return uploadVisitLegacy(v)} /* أي مشكلة في التجهيز السريع: كمّل بالطريقة القديمة */
     v.up.folder=r.folder;v.up.text=true;v.up.v2=true;if(r.ver)try{localStorage.setItem('sf_srv',r.ver)}catch(e){}
-    for(const f of files){const s=(r.sessions||{})[v.id+':'+f.id]||{};v.up.files[f.id]={size:f.size,off:s.next||0,key:v.id+':'+f.id,url:s.url||null,done:!!s.done,folder:r.folder,name:safeName(f.name),type:f.type}}
+    setNoFetch(r.fetch===false);
+    for(const f of files){const s=(r.sessions||{})[v.id+':'+f.id]||{};v.up.files[f.id]={size:f.size,off:s.next||0,key:v.id+':'+f.id,url:s.url||null,done:!!s.done,folder:r.folder,name:safeName(f.name),type:f.type,blob:r.fetch===false,maxBlob:r.blobMax||BLOB_MAX_APP}}
     await saveVisit(v)}
   const todo=files.filter(f=>!(v.up.files[f.id]&&v.up.files[f.id].done));let i=0;
   const worker=async()=>{while(i<todo.length){const f=todo[i++];try{await uploadFile(v,{blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},v.up.files[f.id])}catch(e){if(e.restart){delete v.up.files[f.id];v.up.v2=false;await saveVisit(v)}throw e}await saveVisit(v);updateBanner()}};
@@ -781,7 +814,7 @@ async function pump(){
   const q=S.visits.filter(v=>v.dir==='out'&&v.status==='queued').sort((a,b)=>a.queuedAt-b.queuedAt);if(!q.length)return;
   S.pumping=true;let ok=0,wl=null;
   try{wl=await navigator.wakeLock?.request('screen')}catch(e){}
-  try{for(const v of q){S.upv=v.id;updateBanner();const pc=pctOf(v);if(pc>0&&pc<100&&!resumeSaid.has(v.id)){resumeSaid.add(v.id);toast('الرفع هيكمل من '+pc+'%')}try{await uploadVisit(v);ok++;toast(`تم إرسال تقرير ${v.siteLabel}`)}catch(e){v.lastErr=e.name==='AbortError'?'انقطع الاتصال':e.message;await saveVisit(v);if(e.fatal)break}}}
+  try{for(const v of q){S.upv=v.id;updateBanner();const pc=pctOf(v);if(pc>0&&pc<100&&!resumeSaid.has(v.id)){resumeSaid.add(v.id);toast('الرفع هيكمل من '+pc+'%')}try{await uploadVisit(v);ok++;toast(`تم إرسال تقرير ${v.siteLabel}`)}catch(e){v.lastErr=e.name==='AbortError'?'انقطع الاتصال':niceErr(e.message);await saveVisit(v);if(e.fatal)break}}}
   finally{S.pumping=false;S.upv=null;updateBanner();try{wl&&wl.release&&wl.release()}catch(e){};if(ok&&(S.view==='site'||S.view==='visit'||S.view==='home'))render()}}
 async function queueVisit(v){v.status='queued';v.queuedAt=Date.now();v.lastErr='';await saveVisit(v);toast(navigator.onLine?'بدأ الإرسال':'محفوظ. هيترفع أول ما الإنترنت يرجع');render();pump()}
 
@@ -831,6 +864,7 @@ function openDrawer(){
       S.role==='manager'?h('button',{class:'sec',style:'padding:0 12px;min-height:auto',onclick:()=>secDialog(c)},'تعديل'):null)),
     S.role==='manager'?h('button',{class:'grp',onclick:()=>secDialog(null)},ico('plus'),'قسم جديد'):null,
     S.role==='manager'&&secsOff?h('p',{class:'muted'},'الأقسام محتاجة تحديث صغير في السكريبت عشان تتزامن مع باقي الأجهزة.'):null,
+    S.role!=='manager'?h('button',{class:'grp',onclick:()=>{close();keyGate()}},'دخول المدير'):null,
     h('div',{class:'row'},h('button',{class:'sec',onclick:close},'إغلاق'))));
   ov.addEventListener('click',e=>{if(e.target===ov)close()});document.body.append(ov)}
 function shell(body){
@@ -1018,6 +1052,42 @@ function renderVisit(){
 
 /* ----- more ----- */
 const cfgLinkBtn=()=>S.cfg?h('div',{},h('div',{class:'row'},h('button',{class:'sec',onclick:async()=>{const ok=await copyTxt(makeCfgLink(S.cfg));toast(ok?'اتنسخ رابط الفني. افتحه على موبايل الفني مرة واحدة':'مقدرتش أنسخ، جرّب تاني')}},'نسخ رابط الفني')),h('p',{class:'muted'},'رابط الفني: تفتحه على موبايله مرة واحدة، وهو يتربط بالسكريبت لوحده من غير أي إعداد.')):null;
+/* ---------- مفتاح المدير: بيتحفظ على الجهاز، وخانة إدخال بدل الرسالة المسدودة ---------- */
+const MK_LS='sitefiles-mkey';
+const savedKey=()=>{try{return String(localStorage.getItem(MK_LS)||'').trim()}catch(e){return ''}};
+const saveKey=async k=>{k=String(k||'').trim();try{localStorage.setItem(MK_LS,k)}catch(e){};try{await dbPut('kv',k,'mkey');await dbPut('kv','manager','role')}catch(e){}};
+const dropKey=async()=>{try{localStorage.removeItem(MK_LS)}catch(e){};S.mkey=null;S.role='tech';try{await dbDel('kv','mkey');await dbPut('kv','tech','role')}catch(e){}};
+async function checkKey(k){const old=S.mkey;S.mkey=null;try{const r=await gcall({action:'verify',mkey:k},30000);return !!(r&&r.ok)}finally{S.mkey=old}}
+function keyGate(msg){
+  document.querySelector('.keyov')?.remove();
+  const inp=h('input',{id:'mkin',placeholder:'mk-…',dir:'ltr',autocomplete:'off',spellcheck:'false'});
+  const st=h('p',{class:'status'},msg||'');
+  const submit=async()=>{
+    const k=inp.value.trim();
+    if(!k){st.textContent='اكتب المفتاح الأول.';return}
+    if(!S.cfg){st.textContent='اربط رابط السكريبت الأول من "المزيد"، وبعدين اكتب المفتاح.';return}
+    st.textContent='جاري التأكد…';
+    let ok=false,fatal=false;
+    try{ok=await checkKey(k)}catch(e){fatal=!!(e&&e.fatal)}
+    if(ok){await saveKey(k);S.mkey=k;S.role='manager';ov.remove();toast('تم فتح وضع المدير');render();try{syncSites()}catch(e){};try{syncSecs()}catch(e){};return}
+    await dropKey();
+    st.textContent=fatal?'المفتاح ده مش مقبول. راجع المفتاح اللي في السجل وجرّب تاني.':'تعذر الاتصال بالسكريبت. راجع رابط السكريبت في "المزيد".';
+    inp.value='';
+  };
+  const ov=h('div',{class:'ov keyov'},h('div',{class:'box',role:'dialog','aria-label':'وضع المدير'},
+    h('h3',{},'وضع المدير'),
+    h('p',{class:'muted'},'الصق مفتاح المدير هنا. المفتاح بيطلع من setupManagerKey جوه مشروع السكريبت في Apps Script، وبيبدأ بـ mk-.'),
+    h('label',{for:'mkin'},'مفتاح المدير'),inp,
+    h('div',{class:'row'},
+      h('button',{onclick:submit},'دخول'),
+      savedKey()?h('button',{class:'sec',onclick:async()=>{await dropKey();inp.value='';st.textContent='اتمسح المفتاح المحفوظ. الصق مفتاح تاني.'}},'مسح المفتاح المحفوظ'):null,
+      h('button',{class:'sec',onclick:()=>{ov.remove();if(S.role!=='manager')go('home')}},'إغلاق')),
+    st,
+    h('p',{class:'muted'},'لو المفتاح ضاع: شغّل setupManagerKey تاني من المحرر، هيطبع نفس المفتاح في السجل.')));
+  inp.addEventListener('keydown',e=>{if(e.key==='Enter')submit()});
+  document.body.append(ov);
+  setTimeout(()=>{try{inp.focus()}catch(e){}},250);
+}
 function driveCard(){
   if(S.role!=='manager')return null;
   const st=h('p',{class:'status'});
@@ -1050,7 +1120,7 @@ function renderMore(){
       h('label',{for:'nm2'},'الاسم (اختياري)'),h('input',{id:'nm2',value:S.name,onchange:async e=>{S.name=e.target.value.trim();await dbPut('kv',S.name,'name')}}),
       h('label',{for:'cmp'},h('input',{id:'cmp',type:'checkbox',checked:S.compress,style:'display:inline-block;width:auto;margin-inline-end:8px',onchange:async e=>{S.compress=e.target.checked;await dbPut('kv',S.compress,'compress')}}),'تصغير الصور تلقائيًا'),
       h('div',{class:'row'},h('button',{class:'sec',onclick:async()=>{const ok=await navigator.storage?.persist?.();toast(ok?'التخزين محمي من المسح التلقائي':'المتصفح لم يمنح الحماية. ثبّت التطبيق على الشاشة الرئيسية.')}},'حماية التخزين'),
-        S.role==='manager'?h('button',{class:'sec',onclick:async()=>{await dbPut('kv','tech','role');S.role='tech';S.tab='home';go('home')}},'الرجوع لوضع الفني'):null),usage),
+        S.role!=='manager'?h('button',{class:'sec',onclick:()=>keyGate()},'دخول المدير'):null,S.role==='manager'?h('button',{class:'sec',onclick:async()=>{await dbPut('kv','tech','role');S.role='tech';S.tab='home';go('home')}},'الرجوع لوضع الفني'):null),usage),
     arch.length&&S.role==='manager'?h('div',{class:'card'},h('h3',{},'المواقع المؤرشفة'),...arch.map(s=>h('div',{class:'row'},h('span',{style:'flex:2 1 160px'},s.label),h('button',{class:'sec',onclick:async()=>{const rec={...(S.custom.find(c=>c.id===s.id)||{id:s.id}),archived:false};await saveSite(rec);render()}},'استرجاع')))):null,
     h('p',{class:'muted'},`ملفات المواقع ${APP_VERSION} · Designed by Eng. Amr Hazem (الفكرة الأصلية). أشهر السجل بيانات من السجل وليست مواعيد مؤكدة.`))}
 
@@ -1089,13 +1159,24 @@ async function seedPush(){
 (async()=>{
   try{_db=await openDB();await loadAll();try{await seedApply()}catch(e){}
     if(location.hash.startsWith('#cfg=')){const c=parseCfgLink(location.hash);if(c){await dbPut('kv',c,'cfg');S.cfg=c;setTimeout(()=>toast('تم ربط التطبيق بـ Google Drive'),400)}}
-    if(location.hash.startsWith('#mkey=')){const k=location.hash.slice(6).trim();if(k){S.mkey=k;await dbPut('kv',k,'mkey');S.role='manager';await dbPut('kv','manager','role');setTimeout(()=>toast('تم فتح وضع المدير'),400)}}
+    let __hk='';if(location.hash.startsWith('#mkey=')){__hk=decodeURIComponent(location.hash.slice(6)).trim();try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}}
     if(location.hash.startsWith('#org=')){const n=parseInt(location.hash.slice(5),10);
       if(!isNaN(n)&&ORGS[n]){S.orgLock=n;S.org=n;await dbPut('kv',n,'orgLock');await dbPut('kv',n,'org');setTimeout(()=>toast('تم تثبيت النسخة على '+ORGS[n]),400)}
       else{S.orgLock=null;await dbDel('kv','orgLock');setTimeout(()=>toast('اتفك تثبيت النسخة'),400)}}
-    /* #admin اتلغى: دخول المدير من بوابة المدير فقط */
+    let __gateMsg='';
+    const __sk=savedKey();
+    if(__hk){
+      if(!S.cfg){await saveKey(__hk);S.mkey=__hk;S.role='manager';setTimeout(()=>toast('تم فتح وضع المدير'),400)}
+      else{
+        let __ok=false,__fatal=false;
+        try{__ok=await checkKey(__hk)}catch(e){__fatal=!!(e&&e.fatal)}
+        if(__ok){await saveKey(__hk);S.mkey=__hk;S.role='manager';setTimeout(()=>toast('تم فتح وضع المدير'),400)}
+        else if(__fatal){await dropKey();__gateMsg='المفتاح اللي في اللينك مش مقبول. الصق المفتاح الصح هنا.'}
+        else{await saveKey(__hk);S.mkey=__hk;S.role='manager'}
+      }
+    }else if(__sk){S.mkey=__sk;S.role='manager';await dbPut('kv','manager','role')}
     if(!S.role){S.role='tech';await dbPut('kv','tech','role')}
-    if(S.role==='manager'&&!S.mkey){S.role='tech';await dbPut('kv','tech','role')}
+    if(S.role==='manager'&&!S.mkey){S.role='tech';await dbPut('kv','tech','role');__gateMsg=__gateMsg||'المفتاح المحفوظ على الجهاز مش موجود. الصقه هنا.'}
     try{navigator.storage?.persist?.()}catch(e){}
     let lv=null;try{lv=await dbGet('kv','lastview')}catch(e){}
     if(lv&&lv.t&&Date.now()-lv.t<86400000&&lv.siteId&&site(lv.siteId)&&(lv.view==='site'||lv.view==='visit')){
@@ -1103,6 +1184,7 @@ async function seedPush(){
       history.replaceState({view:S.view,siteId:S.siteId,visitId:S.visitId,tab:'home'},'',location.pathname+location.search);
     }else{history.replaceState({view:'home',tab:'home'},'',location.pathname+location.search)}
     render();
+    if(__gateMsg)setTimeout(()=>keyGate(__gateMsg),600);
     /* v2.7.4: لو فيديو كان بيتضغط واتقطع (قفل الشاشة، خروج، إعادة تحميل) نكمّله */
     try{for(const b of await dbAll('blobs')){if(b&&b.pending&&b.kind==='video'&&b.blob&&compSupported())startCompress(b,b.blob).catch(()=>{})}}catch(e){}
     try{CMT=await dbGet('kv','cmt')||{};CMTSEEN=await dbGet('kv','cmtseen')||{}}catch(e){}
