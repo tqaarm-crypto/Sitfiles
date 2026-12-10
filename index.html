@@ -142,7 +142,7 @@ nav button.on{background:var(--acc-soft);color:var(--acc)}
 </head>
 <body>
 <div id="app"></div>
-<script>const SITES=[];const APP_VERSION='2.7.16-f2';
+<script>const SITES=[];const APP_VERSION='2.7.18';
 /* ===== رابط مستقبل Google Drive (يتحط مرة واحدة هنا، من غير رمز سري) =====
    الفنيين بيرفعوا عليه علطول ومش بيشوفوا أي إعدادات. */
 const DRIVE_URL='https://script.google.com/macros/s/AKfycby0mA5H1ZLz5YFe1w4wd5rOulFxHhT1ZysdJE4sNA0lNlTD5kap-pFAx6s2Qlvb-OpmLQ/exec'; /* ← رابط السكريبت الجديد: الصقه بين العلامتين (يبدأ بـ https://script.google.com/macros/s/ وينتهي بـ /exec) */
@@ -557,12 +557,16 @@ async function addFiles(s,list,meta){
 
 /* ---------- Google Drive uploader (Apps Script receiver) ---------- */
 const CH=6*1024*1024; /* 24 x 256KiB: مسار السكريبت الاحتياطي (كان 3 ميجا) */
+/* ---- v2.7.17: الملف بيتقسم قطع 3 ميجا، كل قطعة طلب لوحدها، والتجميع على السكريبت ---- */
+const PIECE=3*1024*1024; /* مضاعف 3 بايت عشان التجميع يبقى نص base64 واحد */
+const PIECE_MAX=40*1000*1000; /* أكبر ملف بيتجمع في ملف واحد؛ اللي أكبر منه بيوصل أجزاء ويفضل موجود */
+const pieceCount=size=>Math.max(1,Math.ceil(size/PIECE));
 const CHD=8*1024*1024; /* رفع مباشر لـ Google: 32 x 256KiB */
 const PAR=2; /* عدد الملفات اللي بتترفع مع بعض */
 /* ---- v2.7.15: المسار الاحتياطي — الملف كله في طلب واحد للسكريبت (DriveApp على الجانب التاني).
    بيشتغل على أي حساب، حتى اللي ناقصه صلاحية UrlFetchApp. مفيش استكمال بعد انقطاع. ---- */
-const BLOB_MAX_APP=30*1000*1000;
-const BLOB_MAX_TXT='30 ميجا';
+const BLOB_MAX_APP=25*1000*1000;
+const BLOB_MAX_TXT='25 ميجا';
 const NFK='sitefiles-nofetch';
 const noFetchOn=()=>{try{return localStorage.getItem(NFK)==='1'}catch(e){return false}};
 const setNoFetch=v=>{try{if(v)localStorage.setItem(NFK,'1');else localStorage.removeItem(NFK)}catch(e){}};
@@ -589,7 +593,7 @@ async function gcall(body,ms=120000){
 const b64=blob=>new Promise((res,rej)=>{const r=new FileReader();r.onload=()=>res(String(r.result).split(',')[1]||'');r.onerror=()=>rej(r.error);r.readAsDataURL(blob)});
 /* v2.7.15: نص جوجل الخام ("ليس لديك إذن لاستدعاء fetch...") مبقى بيطلع للفني */
 const SCOPERX=/external_request|permission to call|ليس لديك إذن|insufficient|ACCESS_TOKEN_SCOPE/i;
-const SCOPE_MSG='الحساب ناقصه صلاحية رفع مباشر (script.external_request). الملفات لحد ٣٠ ميجا بترفع لوحدها بالمسار الاحتياطي؛ ولو الملف أكبر: افتح السكريبت ← Project Settings ← شيل سطر oauthScopes من appsscript.json ← احفظ ← Deploy ← New version.';
+const SCOPE_MSG='الحساب ناقصه صلاحية رفع مباشر (script.external_request). الملفات لحد ٢٥ ميجا بترفع لوحدها بالمسار الاحتياطي؛ ولو الملف أكبر: افتح السكريبت ← Project Settings ← شيل سطر oauthScopes من appsscript.json ← احفظ ← Deploy ← New version.';
 function niceErr(m){const s=String((m&&m.message)||m||'');return SCOPERX.test(s)?SCOPE_MSG:s}
 
 /* ---------- مزامنة قائمة المواقع مع Drive (المدير يكتب، الكل يقرأ) ---------- */
@@ -695,9 +699,9 @@ async function uploadVisitLegacy(v){
     const st=v.up.files[f.id]||(v.up.files[f.id]={size:f.size,off:0});if(st.done)continue;
     /* v2.7.15: الحساب ناقصه صلاحية UrlFetchApp => الملف كله مرة واحدة */
     if(noFetchOn()){st.blob=true;st.maxBlob=BLOB_MAX_APP;st.folder=v.up.folder;st.name=safeName(f.name);st.type=f.type;st.key=st.key||v.id+':'+f.id}
-    if(st.blob){await uploadBlob({blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},st);st.done=true;await saveVisit(v);updateBanner();continue}
+    if(st.blob){await uploadBlob({blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},st,v);st.done=true;await saveVisit(v);updateBanner();continue}
     if(!st.key){const r=await gcall({action:'file-init',folder:v.up.folder,name:safeName(f.name),type:f.type,size:f.size,key:v.id+':'+f.id});
-      if(r.mode==='blob'||r.error==='nofetch'){setNoFetch(true);st.blob=true;st.maxBlob=r.blobMax||BLOB_MAX_APP;st.folder=v.up.folder;st.name=safeName(f.name);st.type=f.type;st.key=st.key||v.id+':'+f.id;await uploadBlob({blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},st);st.done=true;await saveVisit(v);updateBanner();continue}
+      if(r.mode==='blob'||r.error==='nofetch'){setNoFetch(true);st.blob=true;st.maxBlob=r.blobMax||BLOB_MAX_APP;st.folder=v.up.folder;st.name=safeName(f.name);st.type=f.type;st.key=st.key||v.id+':'+f.id;await uploadBlob({blob:f.blob,size:f.size,name:safeName(f.name),type:f.type},st,v);st.done=true;await saveVisit(v);updateBanner();continue}
       if(r.restart){delete v.up.files[f.id];await saveVisit(v);throw new Error('جلسة رفع قديمة اتلغت — الملف هيتبدأ من الأول في المحاولة الجاية')}
       if(!r.ok)throw new Error(r.error||'فشل بدء رفع الملف');
       st.key=r.key;st.off=r.next||0;if(r.done){st.done=true;await saveVisit(v);updateBanner();continue}await saveVisit(v)}
@@ -742,9 +746,97 @@ function putXhr(body,onp){
     x.onerror=()=>rej(new Error('انقطع الاتصال أثناء الرفع'));
     x.ontimeout=()=>rej(new Error('الرفع خد وقت أطول من المسموح. جرّب تاني والنت أقوى'));
     x.send(JSON.stringify(body))})}
-async function uploadBlob(f,st){
+/* ---- v2.7.17: رفع الملف الكبير على أجزاء، والتجميع على السكريبت ----
+   ليه: الحساب ده مفيهوش صلاحية الرفع المتقطع، فالملف كله في طلب واحد كان بيرجع من
+   الصفر مع أي انقطاع. دلوقتي كل قطعة 3 ميجا بتتحفظ لوحدها، والقطع اللي وصلت معروفة
+   من السكريبت (part-status) مش من ذاكرة التطبيق — فلو التطبيق اتقفل أو الشبكة قطعت،
+   الرفع بيكمل من أول قطعة ناقصة. آخر خطوة: assemble بيجمعهم في ملف واحد بالاسم الحقيقي. */
+function pieceBody(st,i,data,total){
+  return {action:'part',key:st.key,index:i,folder:st.folder,name:st.name||'file',type:st.type||'application/octet-stream',size:total,data:data,token:S.cfg.token,...(S.mkey?{mkey:S.mkey}:{})};
+}
+/* v2.7.18: الملف أكبر من سقف التجميع، أو التجميع فشل — القطع بتفضل في Drive باسم واضح
+   جوه مجلد التقرير ومعاها ملاحظة، والتقرير بيتسجل عادي. مش بنرفض ملف ومش بنضيّع حاجة. */
+async function keepParts(v,f,st,count){
+  const total=f.size;
+  stage('جاري تجهيز أجزاء الملف على درايف');
+  try{
+    const r=await gcall({action:'keepParts',key:st.key,folder:st.folder,name:st.name||f.name,type:st.type||f.type||'application/octet-stream',size:total,count:count},300000);
+    if(!r||!r.ok)throw new Error(/unknown action/i.test(String((r&&r.error)||''))?'السكريبت على الحساب قديم ومبيعرفش يتعامل مع الأجزاء. حدّثه (2.5.5) وجرّب تاني.':((r&&r.error)||'فشل تجهيز أجزاء الملف'));
+    st.off=total;
+    const n=Array.isArray(r.parts)&&r.parts.length?r.parts.length:count;
+    if(v){v.partsCount=n;await saveVisit(v)}
+    toast('الفيديو وصل على '+n+' أجزاء — التفاصيل في ملاحظة جوه مجلد التقرير');
+  }finally{stage(null)}
+}
+async function uploadPieces(v,f,st){
+  const total=f.size,count=pieceCount(total),key=st.key;
+  if(!st.folder||!key)throw new Error('مجلد الرفع مش متحدد. جرّب تبعته تاني.');
+  let have=[];
+  let sup=true;
+  try{const r=await gcall({action:'part-status',key:key,folder:st.folder},60000);
+    if(r&&r.ok&&Array.isArray(r.have))have=r.have;
+    else if(r&&/unknown action/i.test(String(r.error||'')))sup=false}catch(e){if(e.fatal)throw e}
+  /* السكريبت لسه قديم (2.5.3 أو أقل): نرجع للطلب الواحد بدل ما نقع */
+  if(!sup)return uploadWhole(f,st,v);
+  const done=new Set(have);
+  const doneBytes=()=>{let n=0;for(const i of done)n+=Math.min(PIECE,total-i*PIECE);return Math.min(total,n)};
+  st.off=doneBytes();updateBanner();
+  stage('جاري رفع '+(st.name||f.name)+' ('+fmtSize(total)+')');
+  try{
+    for(let i=0;i<count;i++){
+      if(done.has(i))continue;
+      const s0=i*PIECE,e0=Math.min(s0+PIECE,total),before=doneBytes();
+      const data=await b64(f.blob.slice(s0,e0));
+      let ok=false,lastE=null;
+      for(let t=0;t<3&&!ok;t++){
+        try{
+          const r=await putXhr(pieceBody(st,i,data,total),loaded=>{st.off=Math.min(total,before+Math.round(loaded*0.95));updateBanner()});
+          if(r&&r.ok&&r.done){ok=true;done.add(i);st.off=doneBytes();updateBanner()}
+          else if(r&&r.error==='too big')throw new Error('الملف كبير على نسخة السكريبت اللي على الحساب. حدّث السكريبت (2.5.5) وجرّب تاني.');
+          else lastE=new Error((r&&r.error)||'فشل رفع جزء من الملف');
+        }catch(e){
+          if(e.fatal||/too big/.test(String((e&&e.message)||'')))throw e;
+          lastE=e;if(t<2)await wait(1200*(t+1));
+        }
+      }
+      if(!ok)throw lastE||new Error('انقطع الاتصال أثناء الرفع');
+      if(v){v.up=v.up||{files:{}};await saveVisit(v)}
+    }
+    /* أكبر من سقف التجميع: مش بنرفض الملف — القطع بتتنقل باسم واضح جوه مجلد التقرير */
+    if(total>PIECE_MAX)return keepParts(v,f,st,count);
+    stage('جاري تجميع الملف على درايف');
+    let joined=false;
+    try{
+      for(let t=0;t<3&&!joined;t++){
+        const r=await gcall({action:'assemble',key:key,folder:st.folder,name:st.name||f.name,type:st.type||f.type||'application/octet-stream',size:total,count:count},300000);
+        if(r&&r.ok&&r.done){joined=true;break}
+        if(r&&r.error==='missing'&&Array.isArray(r.missing)&&r.missing.length){
+          /* السكريبت شاف قطع ناقصة (اتقفلت قبل ما تتسجل عندنا): نبعتها ونحاول تاني */
+          for(const i of r.missing){
+            const s0=i*PIECE,e0=Math.min(s0+PIECE,total);
+            const rr=await putXhr(pieceBody(st,i,await b64(f.blob.slice(s0,e0)),total));
+            if(!(rr&&rr.ok&&rr.done))throw new Error((rr&&rr.error)||'فشل رفع جزء من الملف');
+            done.add(i);st.off=doneBytes();updateBanner();
+          }
+          continue;
+        }
+        if(r&&r.error==='too big')break;
+        await wait(1500*(t+1));
+      }
+    }catch(e){if(e&&e.fatal)throw e}
+    if(joined){st.off=total;return}
+    /* التجميع فشل (ذاكرة السكريبت مثلًا): القطع تفضل موجودة والتقرير بيتسجل */
+    return keepParts(v,f,st,count);
+  }finally{stage(null)}
+}
+async function uploadBlob(f,st,v){
   const max=st.maxBlob||BLOB_MAX_APP;
+  if(f.size>PIECE)return uploadPieces(v,f,st); /* v2.7.17: أي ملف أكبر من 3 ميجا بيمشي على الأجزاء */
   if(f.size>max)throw new Error('الملف '+fmtSize(f.size)+' أكبر من الحد ('+BLOB_MAX_TXT+'). امسحه من التقرير وابعته تاني، أو صوّر فيديو أقصر.');
+  return uploadWhole(f,st,v);
+}
+/* المسار القديم: الملف كله في طلب واحد — بيستخدم كمان لو السكريبت لسه 2.5.3 (مفيهوش أجزاء) */
+async function uploadWhole(f,st,v){
   const data=await b64(f.blob);
   stage('جاري رفع '+(st.name||f.name)+' ('+fmtSize(f.size)+')');
   let r;
@@ -760,7 +852,7 @@ async function uploadBlob(f,st){
 }
 /* v = الزيارة (أو null للمكتبة)، f = {blob,size,name,type}، st = حالة الملف {off,key,url,folder,...} */
 async function uploadFile(v,f,st){
-  if(st.blob){await uploadBlob(f,st);st.done=true;return} /* v2.7.15: المسار الاحتياطي */
+  if(st.blob){await uploadBlob(f,st,v);st.done=true;return} /* v2.7.15: المسار الاحتياطي */
   const save=async()=>{if(v)await saveVisit(v)};
   const folder=st.folder||(v&&v.up&&v.up.folder)||'';
   if(st.url&&st.direct!==false&&!st.okDirect&&directBad()){st.direct=false;st.why='معطل على الجهاز'}
@@ -1060,7 +1152,7 @@ function renderVisit(){
   cmtSeen(cmtSiteKey(v.siteId));
   return h('div',{},h('button',{class:'sec back',onclick:()=>history.back()},ico('arrow'),'رجوع'),h('h2',{},v.siteLabel),h('bdi',{class:'muted'},v.siteCode),
     h('div',{class:'card'},h('p',{},'الفني: '+(v.tech||'-')),h('p',{},'التاريخ: '+fmtDate(v.at)),v.maint?h('p',{},'الصيانة: '+mlab(v.maint)):null,v.note?h('p',{},'ملاحظات الفني: '+v.note):null,
-      v.dir==='in'?h('p',{},v.confirmed?h('span',{class:'chip ok'},'مؤكد '+fmtDate(v.confirmedAt)):h('span',{class:'chip warn'},'بانتظار التأكيد')):h('p',{},v.status==='sent'?'أُرسل '+fmtDate(v.sentAt):v.status==='queued'?`بانتظار الإرسال (${pctOf(v)}%)${v.lastErr?' · '+v.lastErr:''}`:'مسودة'),
+      v.dir==='in'?h('p',{},v.confirmed?h('span',{class:'chip ok'},'مؤكد '+fmtDate(v.confirmedAt)):h('span',{class:'chip warn'},'بانتظار التأكيد')):h('p',{},v.status==='sent'?'أُرسل '+fmtDate(v.sentAt)+(v.partsCount?' · الفيديو على '+v.partsCount+' أجزاء':''):v.status==='queued'?`بانتظار الإرسال (${pctOf(v)}%)${v.lastErr?' · '+v.lastErr:''}`:'مسودة'),
       c?h('p',{},'الموقع: ',h('bdi',{dir:'ltr'},`${(+c.lat).toFixed(6)}, ${(+c.lng).toFixed(6)}`),' ',h('a',{href:mapLink(c),target:'_blank',rel:'noopener',style:'color:var(--acc)'},'فتح الخريطة')):null,
       ),
     h('div',{class:'card'},h('h3',{},'الملفات'),v.purged?h('p',{class:'muted'},'اتبعتت واتخزّنت عند المدير، ومتمسحة من الهاتف ده.'):box),
